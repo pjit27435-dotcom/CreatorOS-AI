@@ -13,7 +13,7 @@ import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Dashboard, on-device projects and rule-based scene splitting. No AI features yet. */
+/** Dashboard, on-device projects and rule-based scene breakdown. No AI features yet. */
 class MainActivity : Activity() {
 
     private val prefs by lazy { getSharedPreferences("creatoros", MODE_PRIVATE) }
@@ -23,6 +23,10 @@ class MainActivity : Activity() {
     private var nameBox: EditText? = null
     private var storyBox: EditText? = null
     private var shortsChoice: RadioButton? = null
+    private var namesBox: EditText? = null
+
+    // Set only while the scenes screen is open. Each entry writes one edited scene field.
+    private val sceneEdits = mutableListOf<(JSONObject) -> Unit>()
 
     private var showingScenes = false
 
@@ -39,12 +43,14 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         saveCurrent()
+        saveScenes()
         super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (showingScenes) {
+            saveScenes()
             showEditor(editingId)
         } else if (editingId != 0L) {
             saveCurrent()
@@ -63,6 +69,8 @@ class MainActivity : Activity() {
         nameBox = null
         storyBox = null
         shortsChoice = null
+        namesBox = null
+        sceneEdits.clear()
 
         val page = page()
         page.addView(label("CreatorOS AI", 28f, Color.WHITE))
@@ -88,6 +96,7 @@ class MainActivity : Activity() {
         val project = loadProjects().firstOrNull { it.getLong("id") == id }
         editingId = id
         showingScenes = false
+        sceneEdits.clear()
 
         val page = page()
         page.addView(label("Project", 24f, Color.WHITE))
@@ -113,6 +122,13 @@ class MainActivity : Activity() {
         story.gravity = Gravity.TOP
         page.addView(story)
 
+        val names = input(
+            "Kirdaaron ke naam, comma se (jaise: रामू, सीता)",
+            project?.optString("characters").orEmpty()
+        )
+        page.addView(names)
+
+        namesBox = names
         nameBox = name
         storyBox = story
         shortsChoice = shorts
@@ -139,6 +155,11 @@ class MainActivity : Activity() {
         val id = editingId
         val story = storyBox?.text.toString()
         val scenes = splitScenes(story)
+        val suggested = SceneRules.suggest(scenes, namesBox?.text?.toString().orEmpty())
+        val saved = loadProjects().firstOrNull { it.getLong("id") == id }
+            ?.optJSONObject("scenes") ?: JSONObject()
+        namesBox = null
+        sceneEdits.clear()
         nameBox = null
         storyBox = null
         shortsChoice = null
@@ -150,13 +171,60 @@ class MainActivity : Activity() {
         val page = page()
         page.addView(label("Scenes: ${scenes.size}", 24f, Color.WHITE))
         page.addView(label("Andaazan lambai: ${seconds(story)} second", 16f, Color.LTGRAY))
+        page.addView(label("Jagah, kirdaar aur camera apne aap andaaze se bhare hain. Galat ho to badal do.", 14f, Color.GRAY))
+        val seen = mutableMapOf<String, Int>()
         scenes.forEachIndexed { index, scene ->
             page.addView(label("Scene ${index + 1}  (~${seconds(scene)} sec)", 18f, Color.YELLOW))
             val body = label(scene, 16f, Color.WHITE)
             body.setTextIsSelectable(true)
             page.addView(body)
+
+            // Edits are kept by scene text, so adding a scene earlier does not shift them.
+            val repeat = seen.merge(scene, 1, Int::plus)
+            val key = "$repeat|$scene"
+            val mine = saved.optJSONObject(key)
+            val auto = suggested[index]
+
+            fun field(title: String, field: String, guess: String) {
+                page.addView(label(title, 14f, Color.LTGRAY))
+                val shown = if (mine?.has(field) == true) mine.getString(field) else guess
+                val box = input(title, shown)
+                page.addView(box)
+                sceneEdits.add { all ->
+                    val value = box.text.toString().trim()
+                    // Only real changes are stored; the rest stays automatic.
+                    if (value != guess) entry(all, key).put(field, value)
+                    else all.optJSONObject(key)?.remove(field)
+                }
+            }
+            field("Jagah", "place", auto.place)
+            field("Kirdaar", "characters", auto.characters)
+
+            var camera = mine?.optString("camera").orEmpty().ifEmpty { auto.camera }
+            lateinit var cameraButton: Button
+            cameraButton = button("Camera: $camera") {
+                val angles = SceneRules.cameraAngles.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("Camera angle")
+                    .setSingleChoiceItems(angles, angles.indexOf(camera)) { dialog, which ->
+                        camera = angles[which]
+                        cameraButton.text = "Camera: $camera"
+                        saveScenes()
+                        dialog.dismiss()
+                    }
+                    .show()
+            }
+            cameraButton.isAllCaps = false
+            page.addView(cameraButton)
+            sceneEdits.add { all ->
+                if (camera != auto.camera) entry(all, key).put("camera", camera)
+                else all.optJSONObject(key)?.remove("camera")
+            }
         }
-        page.addView(button("Story par wapas") { showEditor(id) })
+        page.addView(button("Story par wapas") {
+            saveScenes()
+            showEditor(id)
+        })
         show(page)
     }
 
@@ -199,6 +267,19 @@ class MainActivity : Activity() {
 
     // ---------- Storage ----------
 
+    private fun entry(all: JSONObject, key: String): JSONObject =
+        all.optJSONObject(key) ?: JSONObject().also { all.put(key, it) }
+
+    private fun saveScenes() {
+        if (!showingScenes) return
+        val projects = loadProjects()
+        val project = projects.firstOrNull { it.getLong("id") == editingId } ?: return
+        val all = project.optJSONObject("scenes") ?: JSONObject()
+        sceneEdits.forEach { it(all) }
+        project.put("scenes", all).put("updated", System.currentTimeMillis())
+        writeProjects(projects)
+    }
+
     private fun loadProjects(): List<JSONObject> {
         val array = JSONArray(prefs.getString("projects", "[]"))
         return (0 until array.length()).map { array.getJSONObject(it) }
@@ -224,7 +305,9 @@ class MainActivity : Activity() {
             .put("name", name)
             .put("story", story)
             .put("shorts", shortsChoice?.isChecked ?: true)
+            .put("characters", namesBox?.text?.toString().orEmpty())
             .put("updated", System.currentTimeMillis())
+        old?.optJSONObject("scenes")?.let { project.put("scenes", it) }
         writeProjects(projects.filter { it.getLong("id") != id } + project)
         return true
     }
